@@ -5,109 +5,6 @@ import { z } from "zod";
 
 // server/auth.ts
 import crypto from "node:crypto";
-var EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString("hex");
-function getSessionSecret() {
-  return process.env.SESSION_SECRET || EPHEMERAL_FALLBACK_SECRET;
-}
-var TOKEN_TTL_MS = 1e3 * 60 * 60 * 12;
-function hashPassword(plain) {
-  const salt = crypto.randomBytes(16).toString("hex");
-  const derived = crypto.scryptSync(plain, salt, 64).toString("hex");
-  return `scrypt$${salt}$${derived}`;
-}
-function verifyPassword(plain, storedHash) {
-  if (!plain || !storedHash || !storedHash.startsWith("scrypt$")) {
-    return false;
-  }
-  const parts = storedHash.split("$");
-  if (parts.length !== 3) {
-    return false;
-  }
-  const [, salt, originalHex] = parts;
-  if (!salt || !originalHex) {
-    return false;
-  }
-  try {
-    const derived = crypto.scryptSync(plain, salt, 64);
-    const original = Buffer.from(originalHex, "hex");
-    if (derived.length !== original.length) {
-      return false;
-    }
-    return crypto.timingSafeEqual(derived, original);
-  } catch {
-    return false;
-  }
-}
-function signSessionToken(user) {
-  const payload = {
-    id: user.id,
-    username: user.username,
-    nama_lengkap: user.nama_lengkap,
-    role: user.role,
-    exp: Date.now() + TOKEN_TTL_MS
-  };
-  const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
-  const signature = crypto.createHmac("sha256", getSessionSecret()).update(encoded).digest("base64url");
-  return `${encoded}.${signature}`;
-}
-function verifySessionToken(token) {
-  if (!token || typeof token !== "string") return null;
-  const parts = token.split(".");
-  if (parts.length !== 2) return null;
-  const [encoded, signature] = parts;
-  if (!encoded || !signature) return null;
-  const expectedSig = crypto.createHmac("sha256", getSessionSecret()).update(encoded).digest("base64url");
-  const sigBuf = Buffer.from(signature);
-  const expBuf = Buffer.from(expectedSig);
-  if (sigBuf.length !== expBuf.length) return null;
-  if (!crypto.timingSafeEqual(sigBuf, expBuf)) return null;
-  try {
-    const payload = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
-    if (!payload || typeof payload.exp !== "number" || payload.exp < Date.now()) {
-      return null;
-    }
-    if (!["admin", "guru", "kepsek", "ortu"].includes(payload.role)) {
-      return null;
-    }
-    return payload;
-  } catch {
-    return null;
-  }
-}
-function requireAuth(req, res, next) {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
-    res.status(401).json({ error: "Silakan masuk terlebih dahulu." });
-    return;
-  }
-  const token = authHeader.slice(7).trim();
-  const payload = verifySessionToken(token);
-  if (!payload) {
-    res.status(401).json({ error: "Sesi Anda telah berakhir. Silakan masuk kembali." });
-    return;
-  }
-  req.user = {
-    id: payload.id,
-    username: payload.username,
-    nama_lengkap: payload.nama_lengkap,
-    role: payload.role,
-    created_at: ""
-  };
-  next();
-}
-function requireRoles(allowed) {
-  return (req, res, next) => {
-    if (!req.user) {
-      res.status(401).json({ error: "Silakan masuk terlebih dahulu." });
-      return;
-    }
-    if (!allowed.includes(req.user.role)) {
-      res.status(403).json({ error: "Anda tidak memiliki hak akses untuk tindakan ini." });
-      return;
-    }
-    next();
-  };
-}
 
 // lib/db.js
 import { neon } from "@neondatabase/serverless";
@@ -236,6 +133,14 @@ async function ensureNeonSchema() {
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )
     `;
+    await sql`
+      CREATE TABLE IF NOT EXISTS user_sessions (
+        token_hash CHAR(64) PRIMARY KEY,
+        user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        expires_at TIMESTAMPTZ NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `;
     await sql`CREATE INDEX IF NOT EXISTS idx_users_role ON users(role)`;
     await sql`CREATE INDEX IF NOT EXISTS idx_santri_wali_user_id ON santri(wali_user_id)`;
     await sql`CREATE INDEX IF NOT EXISTS idx_santri_kelas ON santri(kelas)`;
@@ -246,6 +151,8 @@ async function ensureNeonSchema() {
     await sql`CREATE INDEX IF NOT EXISTS idx_setoran_tanggal ON setoran_tahfidz(tanggal_setoran DESC)`;
     await sql`CREATE INDEX IF NOT EXISTS idx_setoran_jenis ON setoran_tahfidz(jenis_setoran)`;
     await sql`CREATE INDEX IF NOT EXISTS idx_setoran_santri_tanggal ON setoran_tahfidz(santri_id, tanggal_setoran DESC)`;
+    await sql`CREATE INDEX IF NOT EXISTS idx_user_sessions_user_id ON user_sessions(user_id)`;
+    await sql`CREATE INDEX IF NOT EXISTS idx_user_sessions_expires_at ON user_sessions(expires_at)`;
     const countRows = await sql`SELECT COUNT(*)::int AS cnt FROM master_surah`;
     const cnt = Number(countRows[0]?.cnt ?? 0);
     if (cnt < MASTER_SURAH_SEED.length) {
@@ -344,6 +251,134 @@ async function seedSampleAcademicData(guruId) {
       LIMIT 1
     `;
   }
+}
+
+// server/auth.ts
+var TOKEN_TTL_MS = 1e3 * 60 * 60 * 12;
+var memorySessions = /* @__PURE__ */ new Map();
+function hashToken(rawToken) {
+  return crypto.createHash("sha256").update(rawToken).digest("hex");
+}
+function hashPassword(plain) {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(plain, salt, 64).toString("hex");
+  return `scrypt$${salt}$${derived}`;
+}
+function verifyPassword(plain, storedHash) {
+  if (!plain || !storedHash || !storedHash.startsWith("scrypt$")) {
+    return false;
+  }
+  const parts = storedHash.split("$");
+  if (parts.length !== 3) {
+    return false;
+  }
+  const [, salt, originalHex] = parts;
+  if (!salt || !originalHex) {
+    return false;
+  }
+  try {
+    const derived = crypto.scryptSync(plain, salt, 64);
+    const original = Buffer.from(originalHex, "hex");
+    if (derived.length !== original.length) {
+      return false;
+    }
+    return crypto.timingSafeEqual(derived, original);
+  } catch {
+    return false;
+  }
+}
+async function createSessionToken(user) {
+  const rawToken = crypto.randomBytes(32).toString("base64url");
+  const tokenHash = hashToken(rawToken);
+  const expIso = new Date(Date.now() + TOKEN_TTL_MS).toISOString();
+  if (isDatabaseConfigured()) {
+    await ensureNeonSchema();
+    await sql`DELETE FROM user_sessions WHERE expires_at < NOW()`;
+    await sql`
+      INSERT INTO user_sessions (token_hash, user_id, expires_at)
+      VALUES (${tokenHash}, ${user.id}, ${expIso}::timestamptz)
+    `;
+  } else {
+    memorySessions.set(tokenHash, { user, exp: Date.now() + TOKEN_TTL_MS });
+  }
+  return rawToken;
+}
+async function revokeSessionToken(rawToken) {
+  if (!rawToken) return;
+  const tokenHash = hashToken(rawToken);
+  if (isDatabaseConfigured()) {
+    await ensureNeonSchema();
+    await sql`DELETE FROM user_sessions WHERE token_hash = ${tokenHash}`;
+  } else {
+    memorySessions.delete(tokenHash);
+  }
+}
+function extractBearerToken(req) {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    return null;
+  }
+  const token = authHeader.slice(7).trim();
+  return token || null;
+}
+async function requireAuth(req, res, next) {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: "Silakan masuk terlebih dahulu." });
+    return;
+  }
+  const tokenHash = hashToken(token);
+  try {
+    if (isDatabaseConfigured()) {
+      await ensureNeonSchema();
+      const rows = await sql`
+        SELECT u.id, u.username, u.nama_lengkap, u.role, u.created_at
+        FROM user_sessions s
+        INNER JOIN users u ON u.id = s.user_id
+        WHERE s.token_hash = ${tokenHash}
+          AND s.expires_at > NOW()
+        LIMIT 1
+      `;
+      if (!rows.length) {
+        res.status(401).json({ error: "Sesi Anda telah berakhir. Silakan masuk kembali." });
+        return;
+      }
+      const r = rows[0];
+      req.user = {
+        id: Number(r.id),
+        username: String(r.username),
+        nama_lengkap: String(r.nama_lengkap),
+        role: r.role,
+        created_at: String(r.created_at)
+      };
+      next();
+      return;
+    }
+    const session = memorySessions.get(tokenHash);
+    if (!session || session.exp < Date.now()) {
+      memorySessions.delete(tokenHash);
+      res.status(401).json({ error: "Sesi Anda telah berakhir. Silakan masuk kembali." });
+      return;
+    }
+    req.user = session.user;
+    next();
+  } catch (err) {
+    console.error("Session verification error:", err);
+    res.status(503).json({ error: "Gagal memverifikasi sesi ke database. Silakan coba lagi." });
+  }
+}
+function requireRoles(allowed) {
+  return (req, res, next) => {
+    if (!req.user) {
+      res.status(401).json({ error: "Silakan masuk terlebih dahulu." });
+      return;
+    }
+    if (!allowed.includes(req.user.role)) {
+      res.status(403).json({ error: "Anda tidak memiliki hak akses untuk tindakan ini." });
+      return;
+    }
+    next();
+  };
 }
 
 // server/store.ts
@@ -1180,7 +1215,7 @@ function createApiApp() {
     }
     try {
       const adminUser = await bootstrapFirstAdmin(parsed.data);
-      const token = signSessionToken(adminUser);
+      const token = await createSessionToken(adminUser);
       res.status(201).json({ token, user: adminUser });
     } catch (err) {
       const msg = err?.message;
@@ -1226,7 +1261,7 @@ function createApiApp() {
         role: user.role,
         created_at: user.created_at
       };
-      const token = signSessionToken(safeUser);
+      const token = await createSessionToken(safeUser);
       res.json({ token, user: safeUser });
     } catch (err) {
       console.error("Login error:", err);
@@ -1251,14 +1286,19 @@ function createApiApp() {
         res.status(404).json({ error: "Akun peran tidak ditemukan." });
         return;
       }
-      const token = signSessionToken(target);
+      const token = await createSessionToken(target);
       res.json({ token, user: target });
     } catch (err) {
       console.error("Preview session error:", err);
       res.status(500).json({ error: "Gagal menyiapkan sesi." });
     }
   });
-  app.post("/api/auth/logout", (_req, res) => {
+  app.post("/api/auth/logout", async (req, res) => {
+    try {
+      await revokeSessionToken(extractBearerToken(req) ?? void 0);
+    } catch (err) {
+      console.error("Logout revoke error:", err);
+    }
     res.json({ ok: true });
   });
   app.get("/api/auth/me", requireAuth, async (req, res) => {

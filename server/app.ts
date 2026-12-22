@@ -3,9 +3,11 @@ import express from 'express';
 import { z } from 'zod';
 import {
   type AuthenticatedRequest,
+  createSessionToken,
+  extractBearerToken,
   requireAuth,
   requireRoles,
-  signSessionToken,
+  revokeSessionToken,
   verifyPassword,
 } from './auth.ts';
 import {
@@ -202,7 +204,7 @@ export function createApiApp() {
 
     try {
       const adminUser = await bootstrapFirstAdmin(parsed.data);
-      const token = signSessionToken(adminUser);
+      const token = await createSessionToken(adminUser);
       res.status(201).json({ token, user: adminUser });
     } catch (err) {
       const msg = (err as { message?: string })?.message;
@@ -253,7 +255,7 @@ export function createApiApp() {
         role: user.role,
         created_at: user.created_at,
       };
-      const token = signSessionToken(safeUser);
+      const token = await createSessionToken(safeUser);
       res.json({ token, user: safeUser });
     } catch (err) {
       console.error('Login error:', err);
@@ -280,7 +282,7 @@ export function createApiApp() {
         res.status(404).json({ error: 'Akun peran tidak ditemukan.' });
         return;
       }
-      const token = signSessionToken(target);
+      const token = await createSessionToken(target);
       res.json({ token, user: target });
     } catch (err) {
       console.error('Preview session error:', err);
@@ -288,7 +290,12 @@ export function createApiApp() {
     }
   });
 
-  app.post('/api/auth/logout', (_req, res) => {
+  app.post('/api/auth/logout', async (req, res) => {
+    try {
+      await revokeSessionToken(extractBearerToken(req) ?? undefined);
+    } catch (err) {
+      console.error('Logout revoke error:', err);
+    }
     res.json({ ok: true });
   });
 

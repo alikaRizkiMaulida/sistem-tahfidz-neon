@@ -22,6 +22,7 @@ import {
   fetchSurah,
   fetchUsers,
   logout,
+  setAuthToken,
 } from './lib/api';
 import { getRoleLabel } from './lib/format';
 import type {
@@ -111,8 +112,13 @@ export default function App() {
   const handleAuthError = useCallback(
     (err: unknown) => {
       if (err instanceof ApiError && err.status === 401) {
-        setUser(null);
-        pushToast('error', 'Sesi Anda telah berakhir. Silakan masuk kembali.');
+        setAuthToken(null);
+        setUser((prev) => {
+          if (prev !== null) {
+            pushToast('error', 'Sesi Anda telah berakhir. Silakan masuk kembali.');
+          }
+          return null;
+        });
         return true;
       }
       return false;

@@ -117,6 +117,15 @@ export async function ensureNeonSchema(): Promise<void> {
       )
     `;
 
+    await sql`
+      CREATE TABLE IF NOT EXISTS user_sessions (
+        token_hash CHAR(64) PRIMARY KEY,
+        user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        expires_at TIMESTAMPTZ NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `;
+
     await sql`CREATE INDEX IF NOT EXISTS idx_users_role ON users(role)`;
     await sql`CREATE INDEX IF NOT EXISTS idx_santri_wali_user_id ON santri(wali_user_id)`;
     await sql`CREATE INDEX IF NOT EXISTS idx_santri_kelas ON santri(kelas)`;
@@ -127,6 +136,8 @@ export async function ensureNeonSchema(): Promise<void> {
     await sql`CREATE INDEX IF NOT EXISTS idx_setoran_tanggal ON setoran_tahfidz(tanggal_setoran DESC)`;
     await sql`CREATE INDEX IF NOT EXISTS idx_setoran_jenis ON setoran_tahfidz(jenis_setoran)`;
     await sql`CREATE INDEX IF NOT EXISTS idx_setoran_santri_tanggal ON setoran_tahfidz(santri_id, tanggal_setoran DESC)`;
+    await sql`CREATE INDEX IF NOT EXISTS idx_user_sessions_user_id ON user_sessions(user_id)`;
+    await sql`CREATE INDEX IF NOT EXISTS idx_user_sessions_expires_at ON user_sessions(expires_at)`;
 
     // Seed referensi Al-Fatihah & Juz 30 jika belum lengkap
     const countRows = await sql`SELECT COUNT(*)::int AS cnt FROM master_surah`;

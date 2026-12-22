@@ -1,14 +1,17 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
+import { isDatabaseConfigured, sql } from '../lib/db.js';
+import { ensureNeonSchema } from './bootstrap.ts';
 import type { SafeUser, UserRole } from './types.ts';
 
-const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
-
-function getSessionSecret(): string {
-  return process.env.SESSION_SECRET || EPHEMERAL_FALLBACK_SECRET;
-}
-
 const TOKEN_TTL_MS = 1000 * 60 * 60 * 12; // 12 jam
+
+// Cache sesi in-memory khusus mode preview (ketika DATABASE_URL belum dikonfigurasi)
+const memorySessions = new Map<string, { user: SafeUser; exp: number }>();
+
+function hashToken(rawToken: string): string {
+  return crypto.createHash('sha256').update(rawToken).digest('hex');
+}
 
 export function hashPassword(plain: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -40,85 +43,104 @@ export function verifyPassword(plain: string, storedHash: string): boolean {
   }
 }
 
-interface TokenPayload {
-  id: number;
-  username: string;
-  nama_lengkap: string;
-  role: UserRole;
-  exp: number;
+/**
+ * Membuat opaque session token acak yang disimpan sebagai hash SHA-256 di Neon (user_sessions).
+ * Konsisten di seluruh instance serverless Vercel tanpa bergantung pada SESSION_SECRET.
+ */
+export async function createSessionToken(user: SafeUser): Promise<string> {
+  const rawToken = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = hashToken(rawToken);
+  const expIso = new Date(Date.now() + TOKEN_TTL_MS).toISOString();
+
+  if (isDatabaseConfigured()) {
+    await ensureNeonSchema();
+    // Bersihkan sesi kedaluwarsa secara ringan
+    await sql`DELETE FROM user_sessions WHERE expires_at < NOW()`;
+    await sql`
+      INSERT INTO user_sessions (token_hash, user_id, expires_at)
+      VALUES (${tokenHash}, ${user.id}, ${expIso}::timestamptz)
+    `;
+  } else {
+    memorySessions.set(tokenHash, { user, exp: Date.now() + TOKEN_TTL_MS });
+  }
+  return rawToken;
 }
 
-export function signSessionToken(user: SafeUser): string {
-  const payload: TokenPayload = {
-    id: user.id,
-    username: user.username,
-    nama_lengkap: user.nama_lengkap,
-    role: user.role,
-    exp: Date.now() + TOKEN_TTL_MS,
-  };
-  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-  const signature = crypto
-    .createHmac('sha256', getSessionSecret())
-    .update(encoded)
-    .digest('base64url');
-  return `${encoded}.${signature}`;
+export async function revokeSessionToken(rawToken: string | undefined): Promise<void> {
+  if (!rawToken) return;
+  const tokenHash = hashToken(rawToken);
+  if (isDatabaseConfigured()) {
+    await ensureNeonSchema();
+    await sql`DELETE FROM user_sessions WHERE token_hash = ${tokenHash}`;
+  } else {
+    memorySessions.delete(tokenHash);
+  }
 }
 
-export function verifySessionToken(token: string): TokenPayload | null {
-  if (!token || typeof token !== 'string') return null;
-  const parts = token.split('.');
-  if (parts.length !== 2) return null;
-  const [encoded, signature] = parts;
-  if (!encoded || !signature) return null;
-
-  const expectedSig = crypto
-    .createHmac('sha256', getSessionSecret())
-    .update(encoded)
-    .digest('base64url');
-
-  const sigBuf = Buffer.from(signature);
-  const expBuf = Buffer.from(expectedSig);
-  if (sigBuf.length !== expBuf.length) return null;
-  if (!crypto.timingSafeEqual(sigBuf, expBuf)) return null;
-
-  try {
-    const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as TokenPayload;
-    if (!payload || typeof payload.exp !== 'number' || payload.exp < Date.now()) {
-      return null;
-    }
-    if (!['admin', 'guru', 'kepsek', 'ortu'].includes(payload.role)) {
-      return null;
-    }
-    return payload;
-  } catch {
+export function extractBearerToken(req: Request): string | null {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return null;
   }
+  const token = authHeader.slice(7).trim();
+  return token || null;
 }
 
 export interface AuthenticatedRequest extends Request {
   user?: SafeUser;
 }
 
-export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+export async function requireAuth(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  const token = extractBearerToken(req);
+  if (!token) {
     res.status(401).json({ error: 'Silakan masuk terlebih dahulu.' });
     return;
   }
-  const token = authHeader.slice(7).trim();
-  const payload = verifySessionToken(token);
-  if (!payload) {
-    res.status(401).json({ error: 'Sesi Anda telah berakhir. Silakan masuk kembali.' });
-    return;
+  const tokenHash = hashToken(token);
+
+  try {
+    if (isDatabaseConfigured()) {
+      await ensureNeonSchema();
+      const rows = await sql`
+        SELECT u.id, u.username, u.nama_lengkap, u.role, u.created_at
+        FROM user_sessions s
+        INNER JOIN users u ON u.id = s.user_id
+        WHERE s.token_hash = ${tokenHash}
+          AND s.expires_at > NOW()
+        LIMIT 1
+      `;
+      if (!rows.length) {
+        res.status(401).json({ error: 'Sesi Anda telah berakhir. Silakan masuk kembali.' });
+        return;
+      }
+      const r = rows[0] as Record<string, unknown>;
+      req.user = {
+        id: Number(r.id),
+        username: String(r.username),
+        nama_lengkap: String(r.nama_lengkap),
+        role: r.role as UserRole,
+        created_at: String(r.created_at),
+      };
+      next();
+      return;
+    }
+
+    const session = memorySessions.get(tokenHash);
+    if (!session || session.exp < Date.now()) {
+      memorySessions.delete(tokenHash);
+      res.status(401).json({ error: 'Sesi Anda telah berakhir. Silakan masuk kembali.' });
+      return;
+    }
+    req.user = session.user;
+    next();
+  } catch (err) {
+    console.error('Session verification error:', err);
+    res.status(503).json({ error: 'Gagal memverifikasi sesi ke database. Silakan coba lagi.' });
   }
-  req.user = {
-    id: payload.id,
-    username: payload.username,
-    nama_lengkap: payload.nama_lengkap,
-    role: payload.role,
-    created_at: '',
-  };
-  next();
 }
 
 export function requireRoles(allowed: UserRole[]) {

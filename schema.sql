@@ -78,3 +78,13 @@ CREATE INDEX idx_setoran_surah_id ON setoran_tahfidz(surah_id);
 CREATE INDEX idx_setoran_tanggal ON setoran_tahfidz(tanggal_setoran DESC);
 CREATE INDEX idx_setoran_jenis ON setoran_tahfidz(jenis_setoran);
 CREATE INDEX idx_setoran_santri_tanggal ON setoran_tahfidz(santri_id, tanggal_setoran DESC);
+
+-- 5. Tabel Sesi Login (opaque token disimpan sebagai hash SHA-256, aman untuk serverless)
+CREATE TABLE user_sessions (
+    token_hash CHAR(64) PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX idx_user_sessions_user_id ON user_sessions(user_id);
+CREATE INDEX idx_user_sessions_expires_at ON user_sessions(expires_at);

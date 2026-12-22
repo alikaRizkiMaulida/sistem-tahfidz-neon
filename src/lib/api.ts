@@ -41,12 +41,14 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 
   const res = await fetch(path, { ...options, headers });
   if (!res.ok) {
-    let message = 'Terjadi kesalahan saat menghubungi server.';
+    let message = `Terjadi kesalahan saat menghubungi server (HTTP ${res.status}).`;
     try {
       const body = (await res.json()) as { error?: string };
       if (body?.error) message = body.error;
     } catch {
-      // Fallback generic message
+      if (res.status === 404) {
+        message = 'Endpoint API tidak ditemukan (HTTP 404). Pastikan fungsi serverless Vercel sudah ter-deploy.';
+      }
     }
     throw new ApiError(message, res.status);
   }

@@ -1,8 +1,10 @@
 {
+  "buildCommand": "npm run build && esbuild server/app.ts --bundle --platform=node --format=esm --packages=external --outfile=api/_app.mjs",
+  "outputDirectory": "dist",
   "rewrites": [
     {
       "source": "/api/(.*)",
-      "destination": "/api/$1"
+      "destination": "/api/index"
     },
     {
       "source": "/((?!api/).*)",
